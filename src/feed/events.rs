@@ -444,6 +444,9 @@ pub struct CandleEvent {
     pub event_symbol: String,
     /// Timestamp of this event
     pub event_time: Option<u64>,
+    /// Event flags (time-series snapshot markers: 0x01 TX_PENDING, 0x02 REMOVE_EVENT,
+    /// 0x04 SNAPSHOT_BEGIN, 0x08 SNAPSHOT_END, 0x10 SNAPSHOT_SNIP)
+    pub event_flags: Option<u64>,
     /// Day ID (trading session identifier)
     pub day_id: Option<u64>,
     /// Timestamp for the start of this candle

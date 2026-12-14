@@ -20,6 +20,7 @@ use crate::websocket_client::DxLinkWebSocketClient;
 const FEED_SERVICE_NAME: &str = "FEED";
 const DEFAULT_BATCH_TIME: u64 = 100;
 const DEFAULT_MAX_CHUNK_SIZE: usize = 8192;
+const DEFAULT_DATA_CHANNEL_CAPACITY: usize = 100;
 
 /// Configuration options for the feed service
 #[derive(Debug, Clone)]
@@ -28,6 +29,11 @@ pub struct FeedOptions {
     pub batch_subscriptions_time: u64,
     /// Maximum size of subscription chunk to send
     pub max_send_subscription_chunk_size: usize,
+    /// Capacity of the broadcast channel that carries data events to receivers.
+    /// A receiver that falls further behind than this loses events, so a
+    /// time-series snapshot (thousands of Candle events at once) needs a
+    /// capacity above the snapshot size.
+    pub data_channel_capacity: usize,
 }
 
 impl Default for FeedOptions {
@@ -35,6 +41,7 @@ impl Default for FeedOptions {
         Self {
             batch_subscriptions_time: DEFAULT_BATCH_TIME,
             max_send_subscription_chunk_size: DEFAULT_MAX_CHUNK_SIZE,
+            data_channel_capacity: DEFAULT_DATA_CHANNEL_CAPACITY,
         }
     }
 }
@@ -105,8 +112,8 @@ impl Feed {
     ) -> Result<Self> {
         tracing::info!("Creating new Feed instance");
         let (event_tx, event_rx) = mpsc::channel(32);
-        let (data_tx, data_rx) = broadcast::channel(100);
         let options = options.unwrap_or_default();
+        let (data_tx, data_rx) = broadcast::channel(options.data_channel_capacity);
         tracing::debug!("Feed options: {:?}", options);
 
         let parameters = serde_json::to_value(FeedParameters { contract })?;
