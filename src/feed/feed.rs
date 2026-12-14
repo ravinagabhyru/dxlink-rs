@@ -93,6 +93,22 @@ pub struct Feed {
     data_rx: broadcast::Receiver<crate::feed::events::FeedEvent>,
 }
 
+/// Closes a channel whose feed never reached the caller, because `Feed::new` was
+/// dropped after the channel opened.
+struct CloseUnlessReturned(Option<Arc<DxLinkWebSocketChannel>>);
+
+impl Drop for CloseUnlessReturned {
+    fn drop(&mut self) {
+        let Some(channel) = self.0.take() else { return };
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            tracing::debug!("Feed setup dropped; closing channel {}", channel.id);
+            handle.spawn(async move {
+                let _ = channel.close().await;
+            });
+        }
+    }
+}
+
 #[derive(Debug)]
 enum FeedEvent {
     Subscribe(Vec<Value>),
@@ -122,6 +138,7 @@ impl Feed {
             .await
             .open_channel(FEED_SERVICE_NAME.to_string(), parameters)
             .await?;
+        let mut unreturned = CloseUnlessReturned(Some(channel.clone()));
 
         // Setup message listeners
         let config_clone = Arc::new(Mutex::new(FeedConfig::default()));
@@ -240,6 +257,7 @@ impl Feed {
         // Send initial setup message with the requested data format
         feed.send_accept_config().await;
 
+        unreturned.0 = None;
         Ok(feed)
     }
 

@@ -18,14 +18,46 @@ use crate::websocket_client::{
     config::DxLinkWebSocketClientConfig,
     connector::WebSocketConnector,
     messages::{
-        AuthMessage, ChannelRequestMessage, ErrorMessage, KeepaliveMessage, Message, MessageType,
-        SetupMessage,
+        AuthMessage, ChannelCancelMessage, ChannelRequestMessage, ErrorMessage, KeepaliveMessage,
+        Message, MessageType, SetupMessage,
     },
 };
 
 const DXLINK_WS_PROTOCOL_VERSION: &str = "0.1";
 // const VERSION: &str = env!("CARGO_PKG_VERSION");
 const CLIENT_VERSION: &str = concat!("DXF-RS/", env!("CARGO_PKG_VERSION"));
+
+/// Undoes a channel registration when `open_channel_internal` fails or its future is
+/// dropped before the channel is handed to the caller.
+struct OpenRollback {
+    client: DxLinkWebSocketClient,
+    channel_id: u64,
+    /// The CHANNEL_REQUEST may have reached the server, so a rollback must cancel it.
+    requested: bool,
+    armed: bool,
+}
+
+impl Drop for OpenRollback {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        // Only reached when the open future was dropped (error paths roll back inline).
+        let client = self.client.clone();
+        let (channel_id, requested) = (self.channel_id, self.requested);
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle) => {
+                handle.spawn(async move {
+                    client.rollback_channel_open(channel_id, requested).await;
+                });
+            }
+            Err(_) => warn!(
+                "Open of channel {} dropped outside a runtime; its registration is kept",
+                channel_id
+            ),
+        }
+    }
+}
 
 /// WebSocket client for dxLink protocol
 pub struct DxLinkWebSocketClient {
@@ -194,6 +226,14 @@ impl DxLinkWebSocketClient {
             current
         };
 
+        // From here on, a failure or a dropped future must leave nothing registered.
+        let mut rollback = OpenRollback {
+            client: self.clone(),
+            channel_id,
+            requested: false,
+            armed: true,
+        };
+
         // Create a oneshot channel for synchronization
         let (open_tx, open_rx) = tokio::sync::oneshot::channel();
 
@@ -224,12 +264,14 @@ impl DxLinkWebSocketClient {
             }
         });
 
-        // Add channel to map
+        // Add channel to map, dropping the ones their owner has closed: a closed channel
+        // is never reopened, and keeping it would keep its forwarding task alive.
         debug!("Adding channel {} to channels map", channel_id);
-        self.channels
-            .lock()
-            .await
-            .insert(channel_id, channel.clone());
+        {
+            let mut channels = self.channels.lock().await;
+            channels.retain(|_, c| c.state() != DxLinkChannelState::Closed);
+            channels.insert(channel_id, channel.clone());
+        }
         debug!(
             "Channels map now contains {} channels",
             self.channels.lock().await.len()
@@ -243,7 +285,10 @@ impl DxLinkWebSocketClient {
                 "Sending channel request for channel {} {} {}",
                 channel_id, service, parameters
             );
-            if let Err(e) = self
+            rollback.requested = true;
+            // The error is turned into text at once: it is not `Send`, and the rollback
+            // below awaits.
+            let sent = self
                 .send_message(Box::new(MessageType::ChannelRequest(
                     ChannelRequestMessage {
                         message_type: "CHANNEL_REQUEST".to_string(),
@@ -253,8 +298,11 @@ impl DxLinkWebSocketClient {
                     },
                 )))
                 .await
-            {
+                .map_err(|e| e.to_string());
+            if let Err(e) = sent {
                 error!("Failed to send channel request: {}", e);
+                rollback.armed = false;
+                self.rollback_channel_open(channel_id, true).await;
                 return Err(Box::new(DxLinkError::new(
                     DxLinkErrorType::BadAction,
                     format!("Failed to send channel request: {}", e),
@@ -270,6 +318,8 @@ impl DxLinkWebSocketClient {
                 }
                 Ok(Err(e)) => {
                     error!("Error waiting for channel open confirmation: {}", e);
+                    rollback.armed = false;
+                    self.rollback_channel_open(channel_id, true).await;
                     return Err(Box::new(DxLinkError::new(
                         DxLinkErrorType::BadAction,
                         format!("Failed to open channel {}: {}", channel_id, e),
@@ -277,6 +327,8 @@ impl DxLinkWebSocketClient {
                 }
                 Err(_) => {
                     error!("Timeout waiting for channel open confirmation");
+                    rollback.armed = false;
+                    self.rollback_channel_open(channel_id, true).await;
                     return Err(Box::new(DxLinkError::new(
                         DxLinkErrorType::Timeout,
                         format!("Timeout waiting for channel {} to open", channel_id),
@@ -285,7 +337,40 @@ impl DxLinkWebSocketClient {
             }
         }
 
+        rollback.armed = false;
         Ok(channel)
+    }
+
+    /// Removes every registration of a channel whose open failed or was cancelled, and
+    /// cancels it on the server when the request may have been sent. A confirmation that
+    /// arrives afterwards finds no channel and is ignored; the CHANNEL_CANCEL sent here
+    /// already closes the server side.
+    async fn rollback_channel_open(&self, channel_id: u64, requested: bool) {
+        self.pending_channel_opens.lock().await.remove(&channel_id);
+        let channel = self.channels.lock().await.remove(&channel_id);
+        if let Some(channel) = channel {
+            if channel.state() != DxLinkChannelState::Closed {
+                channel.process_status_closed();
+            }
+        }
+        debug!(
+            "Rolled back open of channel {} (requested: {})",
+            channel_id, requested
+        );
+        if requested {
+            if let Err(e) = self
+                .send_message(Box::new(MessageType::ChannelCancel(ChannelCancelMessage {
+                    message_type: "CHANNEL_CANCEL".to_string(),
+                    channel: channel_id,
+                })))
+                .await
+            {
+                warn!(
+                    "Failed to cancel channel {} after a failed open: {}",
+                    channel_id, e
+                );
+            }
+        }
     }
 
     pub async fn add_connection_state_listener(
@@ -997,5 +1082,198 @@ mod tests {
             client.last_auth_token.lock().await.as_ref().unwrap(),
             "test_token"
         );
+    }
+}
+
+/// Failed and cancelled opens against a local server that can withhold CHANNEL_OPENED.
+#[cfg(test)]
+mod open_rollback_tests {
+    use super::*;
+    use futures_util::{SinkExt, StreamExt};
+    use serde_json::json;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio_tungstenite::tungstenite::protocol::Message as WsMessage;
+
+    struct TestServer {
+        url: String,
+        /// Every message the client sent.
+        received: Arc<std::sync::Mutex<Vec<Value>>>,
+        /// Whether a CHANNEL_REQUEST is answered with CHANNEL_OPENED.
+        confirm_opens: Arc<AtomicBool>,
+        /// Messages the test pushes to the client.
+        push: mpsc::UnboundedSender<Value>,
+    }
+
+    impl TestServer {
+        async fn start() -> Self {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("ws://{}", listener.local_addr().unwrap());
+            let received = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let confirm_opens = Arc::new(AtomicBool::new(false));
+            let (push, mut pushed) = mpsc::unbounded_channel::<Value>();
+
+            let (seen, confirm) = (received.clone(), confirm_opens.clone());
+            tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let (mut write, mut read) = tokio_tungstenite::accept_async(stream)
+                    .await
+                    .unwrap()
+                    .split();
+                loop {
+                    let reply = tokio::select! {
+                        Some(value) = pushed.recv() => vec![value],
+                        frame = read.next() => {
+                            let Some(Ok(WsMessage::Text(text))) = frame else { break };
+                            let value: Value = serde_json::from_str(text.as_str()).unwrap();
+                            seen.lock().unwrap().push(value.clone());
+                            match value["type"].as_str() {
+                                Some("SETUP") => vec![
+                                    json!({"type": "SETUP", "channel": 0, "version": "0.1-test",
+                                           "keepaliveTimeout": 60, "acceptKeepaliveTimeout": 60}),
+                                    json!({"type": "AUTH_STATE", "channel": 0, "state": "AUTHORIZED"}),
+                                ],
+                                Some("CHANNEL_REQUEST") if confirm.load(Ordering::SeqCst) => {
+                                    vec![json!({"type": "CHANNEL_OPENED", "channel": value["channel"],
+                                                "service": "FEED"})]
+                                }
+                                _ => vec![],
+                            }
+                        }
+                    };
+                    for value in reply {
+                        if write.send(WsMessage::Text(value.to_string().into())).await.is_err() {
+                            return;
+                        }
+                    }
+                }
+            });
+
+            Self {
+                url,
+                received,
+                confirm_opens,
+                push,
+            }
+        }
+
+        fn cancelled_channels(&self) -> Vec<u64> {
+            let mut ids: Vec<u64> = self
+                .received
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|m| m["type"] == "CHANNEL_CANCEL")
+                .filter_map(|m| m["channel"].as_u64())
+                .collect();
+            ids.sort_unstable();
+            ids
+        }
+    }
+
+    async fn eventually(what: &str, mut check: impl AsyncFnMut() -> bool) {
+        for _ in 0..200 {
+            if check().await {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("timed out waiting for: {what}");
+    }
+
+    async fn connected_client(server: &TestServer) -> DxLinkWebSocketClient {
+        let client = DxLinkWebSocketClient::new(DxLinkWebSocketClientConfig::default());
+        client.connect(server.url.clone()).await.unwrap();
+        eventually("connected and authorized", async || {
+            client.connection_state().await == DxLinkConnectionState::Connected
+                && client.auth_state().await == DxLinkAuthState::Authorized
+        })
+        .await;
+        client
+    }
+
+    async fn registrations(client: &DxLinkWebSocketClient) -> (usize, usize) {
+        (
+            client.channels.lock().await.len(),
+            client.pending_channel_opens.lock().await.len(),
+        )
+    }
+
+    #[tokio::test]
+    async fn timed_out_opens_leave_nothing_registered() {
+        let server = TestServer::start().await;
+        let mut client = connected_client(&server).await;
+
+        for _ in 0..2 {
+            let opened = client
+                .open_channel("FEED".to_string(), json!({"contract": "AUTO"}))
+                .await;
+            assert!(opened.is_err(), "the server never confirms the open");
+            assert_eq!(registrations(&client).await, (0, 0));
+        }
+        eventually("both channels cancelled on the server", async || {
+            server.cancelled_channels() == vec![1, 2]
+        })
+        .await;
+
+        // A confirmation that arrives after the rollback finds no owner and registers nothing.
+        server
+            .push
+            .send(json!({"type": "CHANNEL_OPENED", "channel": 1, "service": "FEED"}))
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(registrations(&client).await, (0, 0));
+
+        // The connection is still usable: the next open succeeds and is the only entry.
+        server.confirm_opens.store(true, Ordering::SeqCst);
+        let channel = client
+            .open_channel("FEED".to_string(), json!({"contract": "AUTO"}))
+            .await
+            .expect("open after the failed ones");
+        assert_eq!(channel.id, 3);
+        assert_eq!(channel.state(), DxLinkChannelState::Opened);
+        assert_eq!(registrations(&client).await, (1, 0));
+
+        // A channel its owner closed is dropped from the map by the next open.
+        channel.close().await.expect("close");
+        let next = client
+            .open_channel("FEED".to_string(), json!({"contract": "AUTO"}))
+            .await
+            .expect("open after a close");
+        assert_eq!(next.id, 4);
+        assert_eq!(registrations(&client).await, (1, 0));
+        eventually("the closed channel is cancelled on the server", async || {
+            server.cancelled_channels() == vec![1, 2, 3]
+        })
+        .await;
+    }
+
+    /// Callers box the open as a `Send` future (tastytrade-rs behind `async_trait`).
+    #[tokio::test]
+    async fn open_channel_future_is_send() {
+        fn assert_send<T: Send>(_: &T) {}
+        let mut client = DxLinkWebSocketClient::new(DxLinkWebSocketClientConfig::default());
+        let open = client.open_channel("FEED".to_string(), json!({"contract": "AUTO"}));
+        assert_send(&open);
+    }
+
+    #[tokio::test]
+    async fn cancelled_open_leaves_nothing_registered() {
+        let server = TestServer::start().await;
+        let mut client = connected_client(&server).await;
+
+        // Drop the open future while it waits for the confirmation.
+        let open = client.open_channel("FEED".to_string(), json!({"contract": "AUTO"}));
+        assert!(tokio::time::timeout(Duration::from_millis(200), open)
+            .await
+            .is_err());
+
+        eventually("the dropped open is rolled back", async || {
+            registrations(&client).await == (0, 0)
+        })
+        .await;
+        eventually("the dropped open is cancelled on the server", async || {
+            server.cancelled_channels() == vec![1]
+        })
+        .await;
     }
 }
